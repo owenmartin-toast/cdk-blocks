@@ -241,22 +241,36 @@ for (const [id, logicalId] of Object.entries(deployedEndpointIds[blocksStack.sta
 With `BlocksBackend`, call `tryFindChild` on the backend instead of the stack, and
 use `cdk.Stack.of(backend).stackName` as the name.
 
-Each `BlocksBackend` in a stack has its own endpoints. With more than one, end every
-key with the backend's construct id, such as `'my-app-prod/Orders'`, and run the
-`for` loop once per backend, reading `endpointIds`:
+Each `BlocksBackend` in a stack has its own endpoints. With more than one, print the
+construct path of every endpoint in the deployed template:
 
-```typescript
-const endpointIds = deployedEndpointIds[`${cdk.Stack.of(backend).stackName}/${backend.node.id}`] ?? {};
+```bash
+aws cloudformation get-template --stack-name my-app-prod --query TemplateBody --output json |
+  node -e 'const { Resources } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    for (const [id, r] of Object.entries(Resources))
+      if (r.Type === "AWS::EC2::VPCEndpoint") console.log(id, r.Metadata?.["aws:cdk:path"]);'
 ```
 
-In the output of step 1, a backend's ids start with its construct path below the
-stack, letters and digits only: `OrdersVpcGw...` for `Orders`, and
-`myservicesOrdersVpcGw...` for `Orders` inside a construct `my-services`.
+The part before `/VpcGw...` or `/VpcIf...` is the path of the backend, such as
+`my-app-prod/Orders`. End every key with `/` and that path, such as
+`'my-app-prod/my-app-prod/Orders'`, and run the `for` loop once per backend, reading
+`endpointIds`:
+
+```typescript
+const endpointIds = deployedEndpointIds[`${cdk.Stack.of(backend).stackName}/${backend.node.path}`] ?? {};
+```
+
+The command needs a JSON template, which `cdk deploy` uploads by default. If it stops
+with a `TypeError`, the template is YAML: read `aws:cdk:path` in it yourself. If it
+prints `undefined`, the app turned path metadata off. Then use the start of the logical
+id (`OrdersVpcGw...`) only if it is different for every backend, or the endpoint's
+`VpcId` if each backend has its own VPC. Otherwise the endpoints can't be told apart:
+don't deploy a mapping you can't confirm.
 
 If stacks with the same name are deployed to several accounts or Regions, their
 ids differ too. Start the keys with the account and Region, such as
-`'111122223333/us-east-1/my-app-prod'` (or `.../my-app-prod/Orders` with several
-backends), and let the `for` loop read `endpointIds`:
+`'111122223333/us-east-1/my-app-prod'` (with several backends, still followed by `/`
+and the path), and let the `for` loop read `endpointIds`:
 
 ```typescript
 const { account, region, stackName: deployedName } = blocksStack;
