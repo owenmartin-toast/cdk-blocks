@@ -36,6 +36,6 @@ The logical ids of the VPC endpoints that CDK Blocks provisions are now fixed (`
 
 3. Deploy. The endpoints are not replaced. If synth prints `has no endpoint`, the entry was not applied: correct its key, or remove it if CDK Blocks no longer creates that endpoint. Keep the other entries for as long as the stack exists.
 
-New stacks need nothing. `VPC.md` has the full steps, also for `BlocksBackend` and for the same stack name in several accounts or Regions, under "Keep the Endpoint IDs of a Deployed Stack".
+New stacks need nothing. `VPC.md` has the full steps, also for one or more `BlocksBackend`s in a stack and for the same stack name in several accounts or Regions, under "Keep the Endpoint IDs of a Deployed Stack".
 
-`stableEndpointIds` in the VPC options (`defaults.vpc`) has no effect and is deprecated. A stack deployed with `true` keeps its ids.
+If you use a canary build and set `stableEndpointIds` in `defaults.vpc`, delete that line: the option is gone, so it is now a TypeScript error in an inline options object and ignored at runtime, and a stack deployed with `true` keeps its ids.

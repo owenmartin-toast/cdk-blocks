@@ -36,12 +36,6 @@ interface BlocksVpcOptions {
    * @default true
    */
   provisionEndpoints?: boolean;
-
-  /**
-   * Has no effect: the endpoint ids are the same with any value.
-   * @deprecated Remove it (see VPC.md, "Endpoint IDs").
-   */
-  stableEndpointIds?: boolean;
 }
 ```
 
@@ -210,7 +204,7 @@ test-apps/vpc-smoke/
 - Per-BB endpoint declarations in each BB's CDK constructor
 - Finalization: collect + deduplicate + provision endpoints
 - Lambda placement in private subnets + security group
-- `BlocksVpcOptions`: `{ network, subnets?, provisionEndpoints?, stableEndpointIds? }`
+- `BlocksVpcOptions`: `{ network, subnets?, provisionEndpoints? }`
 
 ### Phase 2: Per-handler VPC (after configurable compute)
 

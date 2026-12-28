@@ -132,7 +132,7 @@ here.
 The logical id of a Blocks-provisioned endpoint comes from its service's short
 name (`VpcGws3...`, `VpcIflogs...`, `VpcIfssm...`), in a VPC you pass and in one
 CDK Blocks creates. It changes only when the set of endpoints changes. A new
-stack needs nothing. `stableEndpointIds` has no effect and is deprecated.
+stack needs nothing.
 
 ### Keep the Endpoint IDs of a Deployed Stack
 
@@ -241,9 +241,22 @@ for (const [id, logicalId] of Object.entries(deployedEndpointIds[blocksStack.sta
 With `BlocksBackend`, call `tryFindChild` on the backend instead of the stack, and
 use `cdk.Stack.of(backend).stackName` as the name.
 
+Each `BlocksBackend` in a stack has its own endpoints. With more than one, end every
+key with the backend's construct id, such as `'my-app-prod/Orders'`, and run the
+`for` loop once per backend, reading `endpointIds`:
+
+```typescript
+const endpointIds = deployedEndpointIds[`${cdk.Stack.of(backend).stackName}/${backend.node.id}`] ?? {};
+```
+
+In the output of step 1, a backend's ids start with its construct path below the
+stack, letters and digits only: `OrdersVpcGw...` for `Orders`, and
+`myservicesOrdersVpcGw...` for `Orders` inside a construct `my-services`.
+
 If stacks with the same name are deployed to several accounts or Regions, their
-ids differ too. Add the account and Region to the keys, such as
-`'111122223333/us-east-1/my-app-prod'`, and let the `for` loop read `endpointIds`:
+ids differ too. Start the keys with the account and Region, such as
+`'111122223333/us-east-1/my-app-prod'` (or `.../my-app-prod/Orders` with several
+backends), and let the `for` loop read `endpointIds`:
 
 ```typescript
 const { account, region, stackName: deployedName } = blocksStack;
@@ -310,12 +323,6 @@ interface BlocksVpcOptions {
    * @default true
    */
   provisionEndpoints?: boolean;
-
-  /**
-   * Has no effect: the endpoint ids are the same with any value.
-   * @deprecated Remove it (see "Endpoint IDs").
-   */
-  stableEndpointIds?: boolean;
 }
 ```
 

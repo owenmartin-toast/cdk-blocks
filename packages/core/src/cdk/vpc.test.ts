@@ -49,7 +49,6 @@ function synthWith(
 		network: vpc,
 		subnets: opts?.subnets,
 		provisionEndpoints: opts?.provisionEndpoints,
-		stableEndpointIds: opts?.stableEndpointIds,
 	};
 	if (opts?.withContext !== false) initializeVpc(stack, options);
 	bbs(stack);
@@ -684,21 +683,19 @@ describe('finalizeVpc — endpoint logical ids', () => {
 			assert.deepEqual(idsAfterTokens(tokens), baseline, `after ${tokens} tokens`);
 	});
 
-	for (const stableEndpointIds of [undefined, true, false]) {
-		it(`uses the same fixed ids with stableEndpointIds: ${stableEndpointIds}`, () => {
-			// Changing any of these replaces the endpoint on deployed stacks, and that
-			// update fails, so never update this list to make the test pass.
-			assert.deepEqual(endpointIds(synthWith(allServices, { stableEndpointIds })), [
-				'VpcGwdynamodbE6A3F513',
-				'VpcGws34BFD4ACE',
-				'VpcIflogsC41AB1CD',
-				'VpcIfrdsdata8909D09A',
-				'VpcIfsecretsmanager7C70A821',
-				'VpcIfsqs6D17A805',
-				'VpcIfssm3A0A9E4D',
-			]);
-		});
-	}
+	it('derives every id from the service short name', () => {
+		// Changing any of these replaces the endpoint on deployed stacks, and that
+		// update fails, so never update this list to make the test pass.
+		assert.deepEqual(endpointIds(synthWith(allServices)), [
+			'VpcGwdynamodbE6A3F513',
+			'VpcGws34BFD4ACE',
+			'VpcIflogsC41AB1CD',
+			'VpcIfrdsdata8909D09A',
+			'VpcIfsecretsmanager7C70A821',
+			'VpcIfsqs6D17A805',
+			'VpcIfssm3A0A9E4D',
+		]);
+	});
 
 	it('derives a gateway id from a name with token-like text in its prefix', () => {
 		const ids = endpointIds(

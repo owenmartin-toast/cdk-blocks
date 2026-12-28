@@ -61,20 +61,6 @@ export interface BlocksVpcOptions {
 	 * @default true
 	 */
 	provisionEndpoints?: boolean;
-
-	/**
-	 * Has no effect. The construct ids (and so the CloudFormation logical ids) of
-	 * the Blocks-provisioned VPC endpoints always come from each service's short
-	 * name, for example `VpcGws3` and `VpcIflogs`, so they change only when the
-	 * set of endpoints changes. A stack deployed with `true` keeps its ids.
-	 *
-	 * A stack deployed without it has other ids, and its next deploy fails until
-	 * the app keeps them. See "Keep the Endpoint IDs of a Deployed Stack" in
-	 * `VPC.md`.
-	 *
-	 * @deprecated Remove it. The endpoint ids are the same with any value.
-	 */
-	stableEndpointIds?: boolean;
 }
 
 /**
