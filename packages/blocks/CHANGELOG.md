@@ -2,6 +2,517 @@
 
 <!-- doc-snippet: skip-file — release notes show the API of past releases, including the removed AuthBasic and AuthOIDC blocks -->
 
+## 1.1.0
+
+### Minor Changes
+
+- 2cc74da: feat(bb-agent): the chat clients tell the current turn from earlier ones by its id
+
+  The turns of a conversation share a Realtime channel and a message history, and nothing on a chunk or a message said which turn wrote it. A late chunk of the previous turn could be shown as the new turn's answer, and its `done` ended the new turn's stream. After a reconnect, `createChat` and `useChat` compared texts to decide whether the turn had finished, and could adopt an earlier turn's answer or wait 11 minutes for a turn that had failed.
+
+  - `stream()` returns the turn's `dispatchId`, also in the serialized result: `{ channelId, channel: null, dispatchId }`.
+  - Every chunk, and every message a turn saves, carries `dispatchId` and `resumedInterruptIds`, the interrupts its `resume()` answered (empty for a turn of `stream()`). `getConversation()` returns both. They are absent on `approval` messages and on messages saved before this version.
+  - `createChat` and `useChat` drop chunks of another turn before they can change anything, and after a reconnect go by the turn's own messages.
+
+  To use it, return the `channelId` and `dispatchId` of `agent.stream()` from your backend method, and return that method's result from the `sendMessage` callback of `realtimeTransport` (or of `useChat`'s `api`):
+
+  ```ts
+  sendMessage: (channelId, message, conversationId) =>
+    api.agentStream(message, conversationId ?? undefined, channelId),
+  ```
+
+  `sendMessage` and `resume` of `realtimeTransport` may now return anything (`Promise<unknown>`). An app that returns nothing keeps working as before. If your `getConversation` maps the messages, keep `dispatchId` and `resumedInterruptIds`.
+
+  A custom `ChatTransport` can return `dispatchId` from `run()` and apply the new optional `turn` option of `subscribe()` (`TurnChunkFilter`). One that does neither keeps working.
+
+  The canned model provider now gives every tool call a unique id, so an interrupt id does not repeat in a conversation after the dev server restarts.
+
+- c7da235: `Auth` can open a session for an identity your own backend code verified: a native Sign in with Apple identity token, a magic link, a wallet signature. Declare a `type: 'verified'` provider on a `store: 'builtin'` block and call `auth.signInVerified(providerId, { subject, claims?, groups? }, context)` once your check has passed. The session cookie, the session record, `validateUser`, `onSignIn` and the audit records are those of any other sign-in.
+
+  - The block verifies nothing here: it trusts the identity you pass.
+  - The user's `userId` is `verified:<providerId>:<subject>`, so it can never equal another provider's. The provider id must not contain `:`.
+  - The session lasts `session.ttlSeconds` from sign-in. Nothing extends it. Removing the provider from `providers` does not end its sessions: they are refused while it is gone and work again when it is restored. To end every session signed in before a given time (for example after a flaw in your verification), set `sessionsValidFrom` on the provider.
+  - `iss`, `sub` and `auth_time` in the claims you pass are ignored: the block sets them.
+  - A `type: 'verified'` provider has no sign-in route and no `signIn:<id>` action, and `getSignInUrl()` does not accept its id. `signInVerified()` is a compile error on a block without such a provider.
+
+- 8d9b5e7: `emit` and `emitBatch` now write every data point to its own EMF key without overwriting dimensions or the `_aws` envelope.
+
+  - A metric name equal to one of its dimension keys, or a metric name or dimension key of `_aws`, now throws `MetricsErrors.InvalidMetricName` or `MetricsErrors.InvalidDimensions`. Previously the metric value replaced the dimension value or the EMF metadata, so the metric was not published.
+  - A metric name repeated in one `emitBatch` call is written to a separate EMF document, so every value is recorded. Previously only the last value was kept. Metrics that hit this record more data points after upgrading, so their `Sum` and `SampleCount` statistics go up.
+  - Dimension sets are grouped by an unambiguous key, so `{ a: '1&b=2' }` and `{ a: '1', b: '2' }` are no longer reported under the same dimensions.
+  - Metrics with different timestamps in one batch are written with their own timestamps instead of the first metric's.
+  - A value that is not a finite number (`NaN`, `Infinity`) or a timestamp that is not a valid `Date` is now left out of the document with a warning through the `logger` option, and the rest of the batch is still written. Previously it was written as `null`, and an invalid timestamp made CloudWatch skip the whole document. Nothing is thrown, so a ratio that is `NaN` at zero traffic does not fail the request.
+  - `MetricUnit` now lists all 27 units CloudWatch accepts, including `Count/Second`, `Bytes/Second` and `Terabytes`. A unit outside that list throws the new `MetricsErrors.InvalidUnit`. Previously it was passed through unchecked.
+  - A metric named `__proto__` now gets its own value key instead of being written without a value.
+
+- 10e476a: feat(bb-file-bucket): run a handler when an object is created (`onObjectCreated`)
+
+  `FileBucket` takes a new `onObjectCreated: { prefix?, suffix?, handler }` option. The handler runs in the background after an object lands in the bucket, including uploads that go straight to S3 through `putUrl()` or `createUploadHandle()`, `restoreVersion()`, and writes by any other client. It receives `{ path, size, versionId }`; `versionId` is set on versioned buckets (the default) and absent with `versioned: false`.
+
+  - On AWS, S3 sends `ObjectCreated` notifications, filtered by `prefix`/`suffix`, to a dedicated SQS queue that the backend's compute consumes, as it does for an `AsyncJob`. Only this bucket, in this account, can send to the queue. A handler that throws is retried, up to 3 attempts in total, and the event then moves to a dead-letter queue.
+  - `prefix` and `suffix` can contain spaces and other special characters: they are URL-encoded the way S3 encodes keys, which is the form S3 matches filters against. The handler runs for the same keys on AWS as locally: a key that matches only in its encoded form (suffix `1` and key `report!`, encoded `report%21`) is dropped before the handler.
+  - Locally, every matching write runs the handler asynchronously, with the same retry count.
+  - Delivery is at least once and unordered: handlers must tolerate duplicates and reordering. The README shows reading the notified version with `get(path, { versionId })` and keying outputs by path and version.
+  - `event.path` is always a key FileBucket accepts: an object another client wrote under a key FileBucket rejects (such as one with a newline) fails with `ValidationFailed` before the handler runs and ends up in the dead-letter queue.
+  - A folder marker (a key ending in `/`, such as the empty object the S3 console creates for "Create folder") doesn't run the handler and isn't retried; a warning is logged.
+  - A handler that writes into its own bucket under a key matching the filter triggers itself; the README shows how to avoid that.
+  - Not supported on a bucket wrapped with `FileBucket.fromExisting`; that combination fails synth and the local mock.
+
+  Buckets without `onObjectCreated` provision nothing new. `@aws-cdk-blocks/bb-file-bucket` now depends on `@aws-cdk-blocks/bb-async-job`. `aws-cdk-blocks` re-exports `ObjectCreatedOptions`, `ObjectCreatedEvent` and `ObjectCreatedContext`.
+
+- bd16eaa: Add `stableEndpointIds` to the VPC options (`defaults.vpc`). When it is `true`, the logical ids of the Blocks-provisioned VPC endpoints come from each service's short name (`VpcGws3`, `VpcIflogs`, ...). They then change only when the set of endpoints changes. By default the ids come from the service's full name, which embeds CDK token sequence numbers, so an unrelated change or an upgrade can shift them, and CloudFormation then replaces the endpoints.
+
+  The option defaults to `false`, and existing apps synthesize the same endpoint logical ids as before. It is recommended for new apps. Leave it off for a stack that already has Blocks-provisioned endpoints: turning it on replaces those endpoints once, and that update fails and rolls back, because the new S3 gateway endpoint conflicts with the old one's route and the new CloudWatch Logs interface endpoint conflicts with the old one's private DNS. To adopt it on an existing stack, first deploy with `provisionEndpoints: false`, then deploy with the option on. Compute in the VPC can't reach those services between the two deploys. See `VPC.md`.
+
+### Patch Changes
+
+- 62eb34e: `blocks:apigateway:access-logging-disabled` is now an info, not a warning. It reports that a deployment with a durable removal policy has API Gateway access logging off, which is the default of `BlocksPresets.production`, so every app that kept the preset got a warning and failed `cdk synth --strict`. `cdk synth` and `cdk deploy` still print it. To hide it, call `Annotations.of(stack).acknowledgeInfo('blocks:apigateway:access-logging-disabled')` on the stack or backend that `create()` returns; an `acknowledgeWarning` call for this id no longer hides it. The default and the synthesized template are unchanged.
+- 2cc74da: A Realtime stream cancelled before its subscription handle arrives now detaches that handle and rejects `established` with `AbortError` instead of reporting a successful attach. Repeated unsubscribe calls detach at most once. `createChat` does not submit a turn whose stream was abandoned while waiting for attachment.
+- 2cc74da: fix(bb-agent): the chat clients drop what they were doing for a conversation the user has left
+
+  `createChat` and `useChat` do several requests in a row to send a message or to load a conversation. Opening another conversation or destroying the chat between two of them did not stop the rest, so a late answer was applied to whatever was open by then:
+
+  - Opening conversation A and then B, with A's responses arriving last, showed A's messages in B and offered A's pending approval. Approving it sent the resume to B.
+  - Calling `chat.newConversation()` while a message was being sent left `loading` set, so the next `sendMessage()` resolved `false` and that message was dropped. The conversation the abandoned turn created became the current one, and the turn was still submitted with its subscription already closed.
+  - After `destroy()`, a turn or a load that was starting could still open a subscription that nothing closed, submit the turn, and fire callbacks.
+  - A resume sent from `onInterrupt` lost its `loading` state when the paused turn finished closing.
+
+  `loadConversation()`, `newConversation()` and `destroy()` now end the turn and the load in flight at once, also when they are called from a callback. The turn's `loading` is cleared, a turn that was not submitted yet is not submitted, subscriptions are closed even if they are not confirmed yet, and the pending `sendMessage()` and `loadConversation()` promises resolve. A turn the backend had already accepted is not cancelled. A load that is still the current one rejects on a failed request, as before.
+
+  Loading the conversation that is already open keeps a turn that is running in it, with its messages in view, also when the turn ends while its history is read. If the history shows that the turn has ended or waits for approval, `loading` clears: before, a `useChat` reload could miss the turn's last chunk and never accept another message. A message sent while a conversation is loading is no longer removed when its history arrives. `useChat` no longer calls `onLoadingChange(false)` when `loading` was already `false`.
+
+- a6e4851: fix(bb-agent): `complete()` settles when the turn finished before it subscribed
+
+  `complete()` subscribed to the turn's Realtime channel only when it was called, after `stream()` had already dispatched the turn. A `done`, `error` or `interrupt` chunk published before that subscription reached the server was dropped, and `complete()` waited forever. On AWS a fast turn on the AgentCore Runtime could finish first, so an API method awaiting `complete()` timed out with a 504 and a background job could hang. Locally, any `await` between `stream()` and `complete()` caused the same hang.
+
+  Each turn now records its final chunk before publishing it, as a small object under `bb-agent.turn-outcomes/` in the agent's session bucket. `complete()` reads that record, at once and then every 250 ms to 5 seconds, as well as listening on the channel. So it no longer has to be called before the turn ends, and it also settles when its subscription misses the chunk: a subscription that `publish()` couldn't see yet, a refused one, or a socket API Gateway closed (after 10 idle minutes, or 2 hours). If recording fails, `complete()` falls back to the live chunk.
+
+  On AWS a new lifecycle rule expires these objects after a day, which is how long `complete()` can find a finished turn. The bucket is versioned, so S3 keeps an expired object as a noncurrent version until the bucket's noncurrent-version retention removes it (90 days by default). This applies to every turn, including turns of an `inferenceOnly` agent that pass no `conversationId`, which stored nothing before. Locally the objects stay in `.cdk-blocks/local/data`.
+
+  - Once a turn ended with `done` or an error, calling `complete()` again returns the same result. After an `InterruptError`, calling it again waits for the turn that resumes this one, as the headless approval loop in the README expects.
+  - `done`, `error` and `interrupt` chunks now carry an optional `dispatchId` naming the `stream()` or `resume()` call they end. `complete()` uses it so the paused turn's interrupt, arriving late, can't settle the wait for the resumed turn. Chunks are still routed by `type`. During a deploy, a runtime still on the previous version publishes chunks without the field, and `complete()` accepts those as before.
+  - A subscription that can't be opened no longer leaves `complete()` waiting forever: the record delivers the outcome.
+  - A turn that pauses saves its interrupt to the conversation history before publishing it, so a `resume()` sent as soon as `complete()` rejects no longer writes its approvals ahead of the interrupt they answer.
+  - `complete()` still has no timeout, because a turn can run for hours. Inside an API method, bound the wait yourself: API Gateway ends a request after about 29 seconds.
+
+  On AWS every turn makes one extra S3 PUT before its final chunk, whether or not `complete()` is called. A `complete()` call adds S3 GETs while it waits: 10 in the first 29 seconds, then 12 a minute.
+
+- 4134d59: `Agent.getConversation()` now throws `AgentErrors.InvalidUsage` for a `limit` that isn't an integer, where `1.5` used to return 2 messages and `NaN` or `Infinity` returned the whole history.
+- c2c7531: On AWS, `agent.stream()` and `agent.resume()` now send a turn to the AgentCore Runtime again only when the request was throttled. Before, the AWS SDK also sent it again after a lost connection, a timeout or a 5xx answer, which could run the turn twice. They now throw `AgentErrors.StreamFailed` in those cases, and also when the runtime does not acknowledge the turn within 150 seconds, where they had no limit of their own. The error says that the outcome is unknown. The limit covers the wait for the runtime's answer to the request, not the time the AWS SDK needs to get credentials.
+
+  `RetryableConflictException`, which the SDK used to retry, now reaches the caller at once.
+
+- 833ccff: Corrects the `ModelConfig.guardrail` docs: a Bedrock guardrail evaluates prompts and model responses, not tool results. To guard a tool that returns content you don't control, set `untrustedOutput: true` on it.
+- 8c36cae: `Agent.getConversation()` now returns messages written in the same millisecond in the order they were written. Message ids come from a monotonic ULID generator, so a turn's tool call no longer comes back before the user message that caused it.
+- da78db0: An agent with a single Bedrock model no longer asks Bedrock whether the model exists before every turn. The running agent process remembers that the check passed, so later turns of a warm conversation start sooner and a throttled check no longer fails them. A failed check is never remembered, and a turn that fails makes the next one check again. If Bedrock reports that the model no longer exists on a turn that skipped the check, the agent runs the check then, so the turn fails with the same error as before: `AgentErrors.ModelUnavailable` if the check fails, `AgentErrors.StreamFailed` if it still passes. A list of fallback models and `openai-api` models are still checked before every turn.
+- 3189cc7: An `inferenceOnly` agent with `sessionScope: 'shared'` uses the `conversationId` itself as the session id. `stream()` now throws `AgentErrors.InvalidUsage`, before dispatching the turn, when that id isn't 1 to 256 characters of lowercase letters, digits, `-` and `_`, the same way in local development and on AWS. Before, an id over 256 characters failed differently in each place: locally the turn ended with `StreamFailed: Internal error`, and on AWS `stream()` rejected with a raw AgentCore `ValidationException`. The deployed agent also hashes any session id over 256 characters, as it already did for ids under 33, so it never sends AgentCore an id outside the 33 to 256 characters it accepts.
+- 3064c36: A changed `systemPrompt` now reaches existing conversations. Restoring a conversation's session also restored the system prompt of its first turn, so after a deploy an open conversation kept running on the old prompt while its tools updated. The configured prompt now applies on every new turn. A turn paused on an approval finishes on the prompt it started with, and the next turn gets the new one. On the turn a conversation's prompt changes, reasoning blocks from earlier turns are left out of the request, because models that keep earlier thinking can reject reasoning produced under a different prompt.
+
+  Tools with `untrustedOutput` now use one nonce per conversation instead of one per turn. The system prompt and the delimiter around tool output always name the same nonce, and the prompt stays the same across turns, so the prompt cache keeps hitting. Agents without a session, such as `inferenceOnly` calls without a `conversationId`, still get a new nonce on every turn.
+
+- a255cab: The conversation history now keeps the token usage of an `Agent` turn that did not finish. The `assistant` row of a turn stopped by `maxLlmCalls` or `maxToolIterations`, or of a turn that failed, carries `metadata.usage` for the model calls that completed.
+- ba17e13: `ApiError` now stores and sends a status that is neither an integer from 200 to 599 nor a reserved JSON-RPC code (such as `100`, `600` or `404.5`) as `500`, in local dev and on AWS, and a RawRoute answers a reserved code with HTTP `500`, so the client's `e.status` and a RawRoute's response status are always final HTTP status codes.
+- 1e88d52: `ApiNamespace` now type-checks a handler that returns a class instance, such as `new ApiNamespace(scope, 'calc', () => new Calculator())`, which the runtime already dispatched.
+- 74a0338: `AppSetting.put()` now throws `AppSettingErrors.ValidationFailed` for a value with no JSON representation (`undefined`, a function, a symbol, a bigint or a circular object) instead of a raw `TypeError` or SSM `ValidationException`, or, locally on a secret setting, silently storing nothing.
+- b502826: Save the validated JSON form of AppSetting values in local development so the saved value matches what the AWS runtime sends to Parameter Store.
+- cdac5f3: Astro apps whose `redirects:` table uses route parameters now deploy on every front door. A source that ends in a rest parameter (`'/blog/[...slug]': '/posts/[...slug]'`) becomes a wildcard redirect at the front door, with the matched tail spliced into the destination; every other redirect with a route parameter is left to Astro's router. Before, the parameters reached the ALB and API Gateway doors unchanged and the deploy failed.
+- ecc30c6: Astro server builds now route the files copied from `public/` (such as `robots.txt`, favicons and downloads) to the assets bucket, like Nuxt and SvelteKit builds already do. Every front door serves them as static files instead of sending them to the Astro server, so the stacked door's CloudFront edge caches them and they skip the ALB router's 1 MB response limit. A `public/` folder is routed as a whole only when no page can render under it: no same-named page or folder in `src/pages`, no route an integration injects under it, and no top-level dynamic page. Otherwise it stays with the server. When the stacked door's edge is over its behavior budget, single-file static routes now give way before static prefixes, so hashed bundles such as `/_astro/*` keep their S3 behavior.
+- 2fdfac1: `AsyncJob.submit()` and `submitBatch()` now check `delaySeconds` before queueing anything. A value that is not an integer from 0 to 900 throws `AsyncJobErrors.ValidationFailed`, which keeps its name across the RPC boundary. Before, the local mock ran a negative delay immediately and accepted delays above 900 seconds, while on AWS the SQS rejection reached the client as an unnamed 500 error, or from `submitBatch()` as `BatchSubmitFailed`.
+- 8dbfa78: Remove an unused `AsyncJobState` type import from the `AsyncJob` mock entry source (`src/index.mock.ts`). The compiled output and the exported types are unchanged; `AsyncJobState` is still re-exported.
+- 4d0a639: `AsyncJob.submit()` and `submitBatch()` now throw `AsyncJobErrors.ValidationFailed`, in local dev and on AWS, for a payload that cannot be encoded as JSON (`undefined`, a function, a symbol, a bigint anywhere in the value, or a circular reference) instead of a raw `TypeError` that reached the client as an unnamed 500 error, and the local mock now passes the handler the payload's JSON form, as AWS does, rather than the submitted object.
+- 6ddecd9: Reuse validated JSON payloads when enqueuing local AsyncJob batches so a second serialization cannot fail after some jobs have already been queued.
+- 722180b: `AsyncJob.submit()` and `submitBatch()` now validate serialized payloads against the Unicode characters SQS accepts and throw `AsyncJobErrors.ValidationFailed` for unsupported characters in local development and on AWS.
+- e83b4a6: `Auth` can export Cognito's user-activity log to a stack-owned log group with `featurePlan: 'plus'` and the new `activityLog` option.
+- a192583: `Auth` (`store: 'builtin'`): a directly federated provider can now hand its own tokens to `onSignIn`. Set `exposeProviderTokens: true` on a `type: 'oidc'` entry (or spread it onto a `github()`, `customOauth2()` or `stubIdp()` entry), and `onSignIn` receives that sign-in's `refreshToken` and `accessToken`, with their expiry times when the provider states them, as `providerTokens` in a new third argument. An app that offers Sign in with Apple can keep the refresh token, encrypted, and revoke it at Apple when the user deletes their account, as App Store Review Guideline 5.1.1(v) requires; the README shows how. The option is off by default, and an `onSignIn` that takes only `(user, context)` works unchanged. This option sends the tokens to no client, logs none of them and writes none to an audit record (separately, with `allowBearerAuth: true`, `/exchange` still returns the provider's access and refresh tokens to the native client that signed in, as before, unless it sends `tokens: false`), and `providerTokens` is not enumerable, so serializing or logging the argument leaves them out. A default-store block refuses the option: Cognito does not pass the provider's tokens on.
+- e5c661f: The local user pool now refuses a password in the format Cognito refuses: one that begins or ends with whitespace, or contains a line break. `signUp`, `confirmResetPassword`, `updatePassword` (the old and the new password), `auth.admin.setUserPassword` and the `temporaryPassword` of `auth.admin.createUser` answer `InvalidParameterException` (status 400) for such a password under `npm run dev` and in tests, the same answer Cognito gives on AWS. Before, the local user pool stored the password, so a sign-up that worked locally failed after deploy. Other whitespace inside a password is still allowed.
+- e103a68: The local user pool now refuses usernames and passwords that Cognito refuses (an empty username, one over 128 characters or containing whitespace or control characters, and a password over 256 characters) with `InvalidParameterException` before storing anything.
+- 62eb34e: `Auth` reports `@aws-cdk-blocks/bb-auth:RemovalPolicyUnset` only when the user pool would be deleted outside a sandbox: `removalPolicy` is unset, the stack default is `RemovalPolicy.DESTROY`, and the deployment is not a sandbox. Before, every `Auth` without `removalPolicy` got the warning on every synth, including under `BlocksPresets.production`, which retains the pool, and in a sandbox, where the pool is meant to be deleted.
+- b5cc142: Removed an unused internal method of the `Auth` session store that replaced a session without checking that it was unchanged. Nothing called it, so behaviour is unchanged.
+- 8f4d84d: `npm run sandbox` and `npm run deploy` now print `aws signup --profile <name>` for a user with no AWS credentials, when the installed AWS CLI has that command (version 2.41.0 or later). `aws signup` opens the AWS sign-up page, saves credentials for the new project to the profile, and sets the profile Region to the Region of that project. With an earlier AWS CLI, or none, the commands print the sign-up page as before. The line also appears in the warning that the commands print when no Region is set and no credentials are configured, which is the state of a new machine; before, that warning had no sign-up guidance. The commands only print the command and never run it. Profiles that already have credentials (`aws login`, IAM Identity Center, access keys, `credential_process`) get the same guidance as before, and the destroy commands are unchanged. The `AGENTS.md` of new apps tells agents to ask the user before they run `aws signup`.
+- 22cad05: Long agent conversations now lose their oldest messages from the model's context, in batches. After a turn that leaves more than 1.5 times `conversation.windowSize` messages (60 with the default of 40), the agent keeps the last `windowSize` for later turns. A conversation that is already longer is sent in full once more and then trimmed.
+
+  The stored history does not change: `getConversation()` still returns every message. The exception is an `inferenceOnly` agent that reuses a `conversationId`: it has no message table, so its session is the only copy and trimmed messages are lost. Raise `windowSize` to keep more, or use `strategy: 'summarizing'`, which acts only when the model's context overflows.
+
+  Before, the result depended on the installed `@strands-agents/sdk`. Up to 1.28 the window had no effect and every turn sent the whole conversation. From 1.29 the history was trimmed on every turn, so Bedrock's prompt cache never matched the messages of a long conversation. Trimming in batches lets the turns in between reuse the cache. When the cache has expired between turns, or with `cacheConfig: false`, a long conversation costs more than with a trim on every turn; set a smaller `windowSize` to send less.
+
+- a2ddda2: `cdk synth` no longer fails with `Could not resolve "@modelcontextprotocol/client"` while esbuild bundles the backend of an app installed without automatic peer installation, such as pnpm with `autoInstallPeers: false` or npm with `legacy-peer-deps`. `@strands-agents/sdk` requires `@modelcontextprotocol/client` as a peer dependency and `@aws-cdk-blocks/bb-agent` did not declare it, so those installs left it out. The bundle failed in apps with no `Agent` too, because esbuild resolves the agent's Strands import in every backend that imports `aws-cdk-blocks`, and an `Agent` failed on its first turn in local dev. `@aws-cdk-blocks/bb-agent` now depends on `@modelcontextprotocol/client` `^2.3.1`.
+- 1603858: Bedrock prompt caching is now on by default: Strands adds cache points for the models it knows take them, including every `BedrockModels` preset. Set `cacheConfig: false` on the model to send no cache points. For an application inference profile backed by a cache-capable Anthropic model, set `cacheConfig: { strategy: 'anthropic' }` to skip model detection. Updates `@strands-agents/sdk` to 1.28.0.
+- 5ae853c: The compile-time type test of `Auth` (`src/types-test.ts`) now gives the same result in an incremental build as in a full one. Three of its negative cases were reported on a different line when TypeScript checked the package's files in a different order, so `tsc --build` failed after an edit to an unrelated file and kept failing until a forced rebuild. Behaviour and the public types are unchanged.
+- 0f0c781: Preserve unit-test reports by letting AsyncJob and CronJob tests exit naturally and capturing secret and config CLI messages in tests. Runtime behavior is unchanged.
+- 794e9af: Avoid loading the same package twice under the same condition in the export parity tests. The tests still check export names, browser error constants, and browser bundles separately.
+- d3d658b: The Building Block catalog in the `aws-cdk-blocks` README has a new AWS services column. It shows the services each block uses, and says so when a block provisions nothing itself or when its services depend on the configuration.
+
+  Each block README now carries a single `**AWS services:**` line, which the catalog reads. `npm run sync-docs:check` fails when a block has none, and `@aws-cdk-blocks/create-block` scaffolds the line.
+
+- 8fc2801: The npm discovery keyword is now `cdk-blocks`. Every published package carries it in place of `aws-blocks`, so find them with `npm search keywords:cdk-blocks`. If you publish your own Building Block, tag it `cdk-blocks` to be listed with them. `@aws-cdk-blocks/create-block` scaffolds the new keyword, and in every mode, not only outside the monorepo.
+
+  The Building Block catalog in the `aws-cdk-blocks` README lists keywords for every block. They come from the `keywords` of each package's `package.json`, without the `cdk-blocks` tag that every package carries. Before, the catalog read a `**Keywords:**` line in each README, which only `bb-async-job` and `bb-cron-job` had, so the other 19 rows were blank.
+
+  The `bb-async-job` and `bb-cron-job` READMEs no longer have that line. Its terms moved to the `keywords` of each package, so `npm search` finds them too: for example `worker`, `retry` and `batch` for `bb-async-job`, and `schedule`, `periodic` and `recurring` for `bb-cron-job`.
+
+  The README template of `@aws-cdk-blocks/create-block` no longer has a `**Keywords:**` line, and the next steps printed for a block scaffolded in this repository say to add keywords to its `package.json`.
+
+- cd1234e: One request for `/.blocks-sandbox/config.json` that never answered no longer blocks every later API call of the page until it is reloaded. The browser client now asks a second time after 5 seconds, next to the first request, and uses the answer that comes first. When nothing answers for 65 seconds, the waiting calls reject with `AWS CDK Blocks API URL not loaded` instead of waiting forever, and the next call asks again. A page whose config answers within 5 seconds sends one request, as before.
+- 5290e0a: The client response middleware of `Realtime` and `FileBucket` now keeps every own JSON key of an API response, including `__proto__`, as an ordinary data property, and every object it returns has `Object.prototype` as its prototype. Channel and file descriptors still hydrate into live client handles. Apps need no changes.
+- e114168: Record completed local data migrations for long block IDs and shared filenames so deleted data is not restored on the next run.
+- 1ae308a: `installCookieJar()` from `aws-cdk-blocks/utils` no longer replaces a `Cookie` header the caller set. A request with its own `Cookie` header (in `init.headers` or on a `Request`) is sent with that header unchanged, and a `Request` passed without `init` keeps its other headers when the jar adds its cookies.
+- bc97b17: `cdk synth` now fails, naming both construct paths, when two resources in a backend get the same table, queue, schedule, bucket, secret, parameter, log group or Lambda function name, such as two blocks under scope paths `'a-b' > 'x'` and `'a' > 'b' > 'x'`, instead of synthesizing a stack that CloudFormation rejects at deploy.
+- 6f3355b: Add `immutablePaths` to `Hosting`: build-output globs whose files carry a content hash, cached for a year with `immutable` on top of the ones the framework adapter names. A Bun or Parcel build writes its hashed bundles at the build root, where they were revalidated on every load because only `assets/*` counted as hashed for an SPA.
+- e474b0d: `npm run deploy`, `sandbox` and the other app tasks work in a project that has no `typescript` package, such as a Nuxt or Astro app that AWS CDK Blocks was added to. `@aws-cdk-blocks/core` declares `typescript` (`>=5.0.0 <7`) as a peer dependency, so npm installs it with the app, and loads the TypeScript compiler only to read the API's types when it writes the OpenRPC spec. Without it the spec describes every method as `unknown` and says to install `typescript`; methods tagged `@blocksSkipCodegen` stay in it until then. An app pinned to TypeScript 4.x needs TypeScript 5 or later. Adding AWS CDK Blocks to an existing project also adds `typescript` to its devDependencies when it has none, for package managers that skip peers. A package that core imports and can't find is no longer reported as a version mismatch between `aws-cdk-blocks` and `@aws-cdk-blocks/core`.
+- e657fe6: Reject CronJob schedules that EventBridge Scheduler would reject at deploy, in local dev and at synth instead of minutes into `cdk deploy`. A cron expression must set exactly one of day-of-month and day-of-week to `?`, so `cron(0 12 * * MON *)` and `cron(0 0 ? * ? *)` now throw `CronJobErrors.InvalidSchedule`. A day-of-month that no listed month has, such as `cron(0 0 30 2 ? *)`, now throws `CronJobErrors.InvalidSchedule` instead of logging a warning in the local mock. The local mock now throws `CronJobErrors.InvalidTimezone` for `timezone: ''`, as synth already did. A CronJob constructed in the AWS runtime now runs the same schedule and timezone checks as synth, so it rejects the same inputs as the local mock.
+- 3ebe02d: The local `CronJob` mock no longer runs a cron schedule twice for the same slot when its timer fires slightly early.
+- e1c5c6f: The CronJob local mock now sets `scheduledTime` to the schedule slot, formatted to whole seconds (for example `2026-03-01T00:10:00Z`), as EventBridge Scheduler does. It used to report the moment the local timer ran, with milliseconds.
+- 6a60256: Fix apps with several `Dashboard` blocks: each dashboard's redirect route now redirects to that dashboard, and `dashboard.url` on the AWS runtime is that dashboard's own console URL, built from `AWS_REGION` (else `AWS_DEFAULT_REGION`). Previously both pointed at the last dashboard constructed. The AWS runtime's `dashboardName` now also matches the deployed dashboard name (the `dashboardName` option, else the block's `fullId`).
+- 8e7be9a: An `aurora` `DatabaseCluster` can now be created by a stack that has no stack tags, such as one created from the synthesized template with the CloudFormation console or CLI. Before, the cluster's create failed there with `(Service: Rds, Status Code: 500)`: the service does not create an express-configuration cluster whose only tags are CloudFormation's own.
+
+  The cluster now carries the tags applied with `Tags.of()` in the synthesized template, including `blocks:deployment-type` and the `app=<id>` tag that `defaults.appIdentity` stamps on every resource. It keeps its logical id and its other properties, so an existing cluster is updated in place, not replaced.
+
+- bee8c56: `Database` migration files now run with the numbers in their names compared by value, so `1_create.sql`, `2_add_a.sql` and `10_add_b.sql` run in that order instead of `10_add_b.sql` first, locally and on AWS.
+- 4e74182: `Database.transaction()` is now also tested against a real PostgreSQL server with several pooled connections: a statement issued on the block inside the callback runs in that transaction and is rolled back with it. Behaviour is unchanged.
+- 20200b8: The tests of how `Database.transaction()` routes statements now run only against a real PostgreSQL server; the ones that asserted recorded engine calls are removed. Behaviour is unchanged.
+- e51858a: The design notes that ship with these packages (`DESIGN.md`, and `VPC-DESIGN.md` in `aws-cdk-blocks`) were corrected where they no longer matched the code. Four API doc comments that an earlier change had separated from their declarations are back: `mintChannelToken` and `LOCAL_TOKEN_SECRET` in `@aws-cdk-blocks/bb-realtime`, `assetProxyCoreJs` in `@aws-cdk-blocks/hosting`, and `setupBlocksInfra` in `@aws-cdk-blocks/core`. No behaviour changes.
+- e013282: The local dev server no longer sends `Access-Control-Allow-Origin`, `Access-Control-Allow-Credentials` or the other `Access-Control-Allow-*` headers on a request without an `Origin` header, such as `curl`, a same-origin `GET` or a server-side call. That request gets `Vary: Origin` only, as from the deployed API. A preflight (`OPTIONS`) still lists the allowed methods and headers with or without an `Origin`, and a request with an `Origin` gets the same headers as before.
+- bfadca1: The dev server now answers a JSON-RPC call with a 413 `PayloadTooLarge` when its request would exceed Lambda's 6 MB invoke payload limit on a serverless compute, the default (a container namespace keeps the 10 MiB limit), where it used to accept bodies up to 10 MiB that the deployed API Gateway never delivers to the function.
+- ed9bda5: The local dev server now tells the browser to call the API at the same-origin `/cdk-blocks/api` for every bind address, not only for `0.0.0.0` or `::`. It used to serve `http://localhost:<port>/cdk-blocks/api` from `/.blocks-sandbox/config.json`, so a page opened at `http://127.0.0.1:<port>` made its API calls to another origin. `.cdk-blocks-sandbox/config.json` on disk and the `BLOCKS_API_URL` the dev server gives the frontend command keep the absolute URL, because Node.js clients and codegen read them and have no page origin.
+- c102bac: Show documentation help for `npm run help docs:api`, `npm run help docs:search`, and `npm run docs:search -- --help` without requiring a search term.
+- ef305b8: Document when the backend module runs. The README and the scaffolded `AGENTS.md` gain a "What runs when" section: `cdk-blocks/index.ts` is imported at CDK synth, on each Lambda cold start and by the local dev server, so its top-level statements run in all three. It shows a data call and a network call at module scope, which fail synth or run before any request, and the same work done inside an API method or lazily on first use.
+- f8de1e6: EmailClient: `send()` and `sendBatch()` now reject a message with no recipients (To, CC and BCC all empty or absent) with `InvalidInputException`, on the local mock and before calling SES on AWS. Previously the mock returned a message ID for `send({ to: [] })` while SES rejects it.
+- 9227c09: Avoid repeating identical CDK synths in the API front-door tests. The tests still synthesize a standalone stack and an embedded backend for both the CloudFront and API Gateway configurations.
+- 901710f: No change in behaviour: tests only. Tests that start a child process with a hand-built environment now turn CLI telemetry off in it, so a first run on a machine that has never run the CLI no longer fails on the first-run notice.
+- 338b6e6: Next.js image optimization now works behind the API Gateway front doors. The HTTP and REST doors route `/_next/image`, and the `/_next/image/` that apps with `trailingSlash: true` request, to the image function (under the `basePath`, when the app has one), and the REST door hands that function the event format it reads. Before, neither door had a route for it, so every `next/image` request got a 404.
+- 896cdab: The ALB and API Gateway doors' asset proxy now answers byte-range requests: a single `Range` (`bytes=0-9`, `bytes=500-`, `bytes=-500`) is read from S3 as that range and answered with `206 Partial Content` and `Content-Range` (never gzipped), and every file response carries `Accept-Ranges: bytes`. A range longer than the door's response limit allows, including a browser's first media request `bytes=0-`, is shortened to what fits (about 704 KiB on ALB, 4.4 MiB on API Gateway; `maxRangeBytes` in `AssetProxyOptions` overrides it) and the client asks for the rest, so video and audio seeking and resumable downloads of static files of any size work behind these doors, as on the CloudFront door. A range no byte of the file satisfies (past the end, `bytes=-0`) is a `416`. Several ranges, a malformed range, or an `If-Range` that names another version of the file get the whole file (`200`).
+- 5b79256: Next.js on Lambda no longer gzips a response that has no body. A `HEAD` request, or a `1xx`, `204`, `205` or `304` response, requested with `Accept-Encoding: gzip`, was sent with `content-encoding: gzip`, a 20-byte empty gzip body and, for `HEAD`, without its `Content-Length`. It is now sent uncompressed, with its headers as the app set them. The SSR cache guard on Node.js servers now reads the headers of `res.writeHead(status, undefined, headers)` and `res.writeHead(status, null, headers)`, which it skipped before, and no longer makes Node reject a `writeHead` call that passes its headers as an array of `[name, value]` pairs when the guard rewrites `Cache-Control`.
+- 2cd21a5: When the first deploy of an app with `Hosting` fails after the build was uploaded and before its CloudFront distribution is ready, the hosting bucket no longer blocks the rollback. Before, such a stack ended in `ROLLBACK_FAILED`, and a later delete in `DELETE_FAILED`, with "The bucket you tried to delete is not empty. You must delete all versions in the bucket." on the hosting bucket. The resource that empties the bucket waited for the bucket policy, which names the distribution, so it did not exist yet and the rollback had nothing to empty the bucket with.
+
+  That resource now gets its permissions from a policy on the auto-delete function's role (`HostingBucketAutoDeleteAccess`: `s3:GetBucketTagging` and `s3:ListBucketVersions` on the bucket, `s3:DeleteObject` and `s3:DeleteObjectVersion` on its objects) and waits for that policy instead of the bucket policy. It needs only the bucket, and every upload waits for it. A deploy that fails while an upload is still running is not fully covered: that upload goes on writing. The CloudFront door gives it time to end, because CloudFormation deletes the upload function and its role (about 20 seconds) before it empties the bucket. An upload that runs much longer than that, or one on another door, can still leave objects behind, and that rollback ends in `ROLLBACK_FAILED` as before.
+
+  The next deploy of an existing stack adds the policy and replaces nothing: the resource that empties the bucket keeps its logical id. With `storage.retainOnDelete: true` nothing changes: the bucket is kept and nothing empties it. A stack already in `ROLLBACK_FAILED` for this reason can only be deleted: empty the bucket, all versions included, then delete the stack.
+
+- f94ed7f: The SSR cache guard now reads `Vary` behind the CloudFront door and the stacked door. CloudFront ignores `Vary`, so a shared-cacheable response that varies on a request header outside the server-route cache key (for example `Vary: Accept-Language` with `Cache-Control: public, s-maxage=60`) was stored once and served to every visitor whatever that header said. Such a response, and any shared-cacheable response with `Vary: *`, is now sent as `Cache-Control: private, no-store`, keeps its `Vary` header for the browser, and the server logs once per header name why. `Accept-Encoding`, the Next.js router headers and, on the CloudFront door, `cacheKeyHeaders` count as keyed, and `Vary: Cookie` is left to the existing cookie rule; add a header to `frontDoor.features.cacheKeyHeaders` to cache one copy per value instead. On the CloudFront door, a Next.js App Router page whose path an intercepting route can match carries `Vary: Next-Url`, so it is no longer edge-cached unless `next-url` is added to `cacheKeyHeaders`.
+- 03fb5c4: On the CloudFront door, a `domain` with several names in `domainName` (such as `example.com` and `www.example.com`) and a hosted zone now gets one certificate that covers every name. The certificate covered only the first name, so CloudFront rejected the others and the deploy failed. The certificate of an app with a single domain name doesn't change, nor does a `certificate` you pass yourself. An app that already deploys with several names because the first is a wildcard that covers the others (such as `*.example.com` with `app.example.com`) gets a new certificate on its next deploy. The new certificate is issued before the distribution switches to it, so that deploy can take several minutes longer.
+- 62eb34e: An app that uses `Hosting` with its defaults no longer gets three warnings on every `cdk synth`, `cdk deploy` and `cdk explore`, so `cdk synth --strict` passes on it. No synthesized template changes.
+
+  - `@aws-cdk-blocks/hosting:MonitoringAlarmTopicHasNoSubscribers` (the alarm topic has no subscriber) is now an info. `cdk synth` still prints it until the topic is subscribed. To hide it, call `acknowledgeInfo(id)` on the stack that owns the topic; an existing `acknowledgeWarning(id)` call there keeps working.
+  - `@aws-cdk-blocks/hosting:CloudFrontAlarmRegionUnresolved` (a stack without `env` creates the CloudFront 5xx alarm in its own region) is an info when the CDK CLI deploys the stack to us-east-1, where the alarm works; hide that one with `acknowledgeInfo(id)`. For any other region it stays a warning, and now names the region.
+  - Hosting sets `minimumProtocolVersion` on the CloudFront distribution only with a custom certificate. CloudFront ignores the setting without one, and aws-cdk-lib 2.264.0 and later warn about it (`@aws-cdk/aws-cloudfront:minimumProtocolVersionWithoutCertificate`).
+
+- 67336fc: Docs: the hosting and core READMEs now describe three behaviours that were undocumented:
+
+  - The `us-east-1` stack that holds Lambda@Edge functions outside `us-east-1` keeps CDK's name, `edge-lambda-stack-<hash>`, unless `defaults.appIdentity` names it `<id>-edge` (or `HostingConstruct`'s `edgeStackId` is set). The READMEs say how to find it and how to delete it after the app stack.
+  - On the CloudFront door, a missing static file with no 404 page to map it to answers with S3's `NoSuchKey` XML (`404`, `application/xml`), while the ALB and API Gateway doors' asset proxy answers with the app's 404 page or a plain `Not Found`. The README no longer says the asset proxy answers "like the CloudFront door".
+  - A new "Header hygiene" section lists the internal headers Hosting removes and the request-id headers it keeps (`x-amzn-requestid`, `x-amz-apigw-id`, `apigw-requestid`, `lambda-web-request-id`), and shows how to remove the ones CloudFront allows with your own `frontDoor.features.responseHeadersPolicy`.
+
+- 17a2765: Retain a replaced Lambda@Edge function version instead of deleting it. A deploy that changed Next.js middleware or an Edge route waited several minutes on deletes that Lambda refuses while CloudFront still holds the old version's replicas, then warned that resources failed to delete. Replaced versions now stay in place without running. A retained version has no invocation charge, but its code still counts toward the `us-east-1` Lambda code storage quota, and each Next.js build adds one, so prune versions the distribution no longer uses once CloudFront has removed their replicas. Read the live version ARNs from the distribution's cache behaviors (`aws cloudfront get-distribution-config`, `LambdaFunctionAssociations`), not from the highest version number, which after a rolled-back deploy can be one CloudFront doesn't run. List each edge function's versions with `aws lambda list-versions-by-function --region us-east-1 --function-name <function-name>` and delete each unused one with `aws lambda delete-function --region us-east-1 --function-name <function-name> --qualifier <version>`; without `--qualifier` the command deletes the whole function. Lambda rejects the delete while replicas remain. The Hosting README's Next.js section has the full steps.
+- 25b234a: Behind every built-in front door, the server now sees the public host, scheme and client address. Hosting rewrites each request from values the door itself sets before the server sees it: `Host` and `x-forwarded-host` name the public host, `X-Forwarded-For` holds only the client's address, and `x-forwarded-proto` is the viewer's scheme, also behind the stacked door, whose edge → router hop may be plain HTTP. Behind the CloudFront and stacked doors the client address comes from a new `x-blocks-viewer-ip` header that the door's viewer-request function sets from the viewer's address (and that never reaches the server); behind API Gateway it is the event's `sourceIp`; behind the ALB, the entry the ALB appended. Nothing a client sends in `X-Forwarded-For` becomes the client address. Nuxt's `useRequestURL()` behind the CloudFront door is the public URL instead of the origin's, and SvelteKit's `getClientAddress()` is the client's address instead of a loopback or link-local one (`ADDRESS_HEADER` and `XFF_DEPTH` are set, on Lambda and on Web Functions; they are dropped where requests aren't rewritten, so a bring-your-own door keeps reading the socket). Astro reads these headers once `security.allowedDomains` names the host; the README's "The host the server sees" lists what each door is trusted for.
+
+  What changes for a server behind a built-in door: `Host` is the public host instead of the origin's; `X-Forwarded-For` is one address instead of the full chain; behind the CloudFront and stacked doors, a Lambda event's `requestContext.identity.sourceIp` / `requestContext.http.sourceIp` is the client's address instead of CloudFront's. If your app reads `Host` to find the origin, or walks the `X-Forwarded-For` chain, check it against these values.
+
+- 0553cf2: Prerendered HTML behind the CloudFront door now answers a repeat request's `If-None-Match` with `304 Not Modified`. HTML files are uploaded with `Cache-Control: max-age=0, must-revalidate` instead of `no-cache, no-store, must-revalidate`, so CloudFront keeps a copy and revalidates it on every request. A deploy's new HTML is still served on the first request after it, because every HTML request resolves to the current build's key. Files listed in `staticAssets.noCachePaths` keep `no-cache, no-store, must-revalidate`. A `304` for an HTML page still moves the skew-protection cookie to the current build. On the ALB and API Gateway doors, HTML gets the same `Cache-Control`, and the asset proxy's `304 Not Modified` now carries the app's header rules, as its `200` does, so a reload keeps a configured header such as `Referrer-Policy`.
+- 18304d2: Fix the CloudFront door caching one image format for every viewer. Image optimization requests (Next.js `/_next/image`, the Nuxt and Astro image endpoints) are keyed by the default behavior's cache policy, which left out `Accept`, so the first viewer's format was served to every later one: a client without WebP support got a cached WebP, or a WebP-capable browser got the source PNG. On image routes the edge router now joins the viewer's `Accept` fields into one value, sends it to the image optimizer as its only `Accept` field, and writes a SHA-256 digest of it into an `x-blocks-image-accept` header that the SSR cache policy keys on when the app has an image optimizer. The optimizer negotiates on exactly the value the cache key covers, so a viewer that rejects a format (`image/webp;q=0`) never gets it from the cache, and a long `Accept` is not forwarded twice. The router keeps `Accept` on image routes even when `cacheKeyHeaders` lists it, and the IPX image function (Nuxt) reads every `Accept` field of an API Gateway event, not only the last. `Accept` stays out of the page cache key. With an image optimizer, `x-blocks-image-accept` is reserved and synth rejects it in `cacheKeyHeaders`; without one, the router leaves that header alone. The header takes a free cache-key header slot; an app whose `cacheKeyHeaders` already uses all five keeps its cache key and gets a `@aws-cdk-blocks/hosting:ImageAcceptNotInCacheKey` synth warning.
+- 47f10fb: The Nitro adapter (Nuxt) accepts `nitropack` 2.14 without the out-of-range warning. Nuxt 4.7 requires `nitropack` 2.14, so every app on it was told at each build that its `nitropack` was "outside the version range this adapter was verified against". The adapter's changes to Nitro's `aws-lambda` handler apply to 2.14 as they do to 2.13: the app receives the path, the method and the binary request body of REST API, Application Load Balancer and payload 2.0 events.
+- 7ba29e0: A Nuxt (Nitro) route rule with `isr` and no `swr` or `cache` now prints a warning at build that names the route. Nitro implements `isr` only in its Vercel, Netlify and Zeabur presets, so on AWS such a route was not cached, without a word. Not named: a rule that also sets `prerender: true` (served from S3), the `_payload.json` rule Nuxt adds for a named route, and a route under a broader `swr` or `cache` rule. The warning, and the README, point to `swr: <seconds>`, which caches the page at the edge.
+- 782e346: Nuxt / Nitro `redirect` route rules with a `/**` destination now redirect to the same URL Nitro does: `'/blog/**': { redirect: '/posts/**' }` sends `/blog/a/b` to `/posts/a/b` (it sent `/posts/*a/b`) on every front door. A rule without a status now defaults to 307, as in Nitro, and a rule the door can't reproduce (a destination ending in a single `*`) is left to the Nitro server.
+- 937473c: The Nuxt image function (`@nuxt/image` with IPX) downloads each original from S3 once instead of twice. It read the metadata with a `GetObject` whose body it never consumed, so each image also left an S3 connection open, and a function instance could stop answering after about 50 images. It now reads the metadata with `HeadObject`, which the function's existing permissions cover.
+- b9e25f0: A new CloudFront-hosted site now answers `503` while its routes reach the edge, instead of a wrong page. On the first deploy of a site behind the CloudFront door, the distribution starts serving tens of seconds before its route table is written to the KeyValueStore, and the write then takes a few seconds to reach every edge location. Until then the edge router forwarded each request unchanged to the assets bucket: `/` came back `200 application/xml` instead of the site's page, which CloudFront could cache for a day on a static site, and every other page was not found.
+
+  The router now answers `503 Service Unavailable` with `Cache-Control: no-store` and `Retry-After: 5` until the route table is there. That response is never cached, so the site serves normally as soon as the routes arrive. The same applies if the edge can't read the route table.
+
+- bf4b9f3: The CloudFront door no longer replaces 500 and 503 responses with the built-in "Service Temporarily Unavailable" page for an app with a server, so an API route's JSON error and the framework's own error page reach the client with their status. Two other responses pass through the same way: a 500 that API Gateway answers in front of the server (for example `{"message": "Internal server error"}` when the function is throttled), and a 503 that CloudFront generates itself (a CloudFront Function or Lambda@Edge error), which now carries CloudFront's default error body. The built-in page now answers only 502 and 504: the responses CloudFront generates when the server function fails or times out, and any 502 or 504 body the server sends itself. `errorPages.serverError` still maps 500 to the app's page. The error caching minimum TTL stays 0 for all of these statuses, so a response without caching headers is not cached; one that sets `max-age`, `s-maxage` or `Expires` is cached for that time. The SSR cache guard now also rewrites a credentialed or cookie-setting 500, 502, 503 or 504 that carries such a TTL to `private, no-store` and removes its `Expires`, even when it is already `private`, `no-store` or `no-cache`, because CloudFront ignores those directives on these statuses.
+- fb9bc31: A SvelteKit app whose server code imports a package from its `dependencies` (for example `withAuth` from `aws-cdk-blocks/server`) now runs after a deploy. Until now the server function shipped `build/` without `node_modules`, so every server-rendered page failed with `ERR_MODULE_NOT_FOUND` while the deploy reported success. The build now bundles the server's dependencies through a build-only Vite plugin (`ssr.noExternal: true`) that a Node.js preload adds without writing to your project, and synth fails with `SvelteKitUnbundledDependencyError` when the server still needs a module that `build/` can't provide. Optional imports that the code handles failing don't fail synth, and a destroy skips the check.
+- 8cf0ec8: `waf: { webAclArn }` compiles without `enabled`. A web ACL of your own needed a meaningless `enabled` (ignored when `webAclArn` is set), and without it `frontDoor: { features: { waf: { webAclArn } } }` failed with an error naming the stacked door's settings. The `waf` setting now takes the new `HostingWafSettings`: either `enabled` or `webAclArn`. `HostingWafConfig` is unchanged (`enabled` stays required), and a door built with `defineFrontDoor` still receives `features.waf.enabled` as a boolean (`false` when only `webAclArn` was given). An empty `webAclArn` without `enabled` now fails synth with `InvalidFrontDoorSettingError` instead of attaching no web ACL.
+- 8d817ff: Stage local data migration copies outside the block data by default so interrupted copies do not appear as extra FileBucket objects.
+- 1252790: `KnowledgeBase` with a local folder source now starts a new Bedrock ingestion job when a deploy adds, edits or deletes a document. Before, only the first deploy started a job, so Bedrock kept serving the old documents and `isSynced()` returned `true` from that first job. The `StartIngestion` call now carries a fingerprint of the uploaded content as its job description, so a deploy with unchanged documents leaves the template as it is and starts no job. Bedrock runs one ingestion job per data source at a time, so when the previous job is still running, the deploy (or its rollback) now waits for it at `StartIngestion`, then starts the new job, instead of failing or leaving the stack in `UPDATE_ROLLBACK_FAILED`. It waits up to 45 minutes; after that the deploy finishes without a new job. A new `IngestionStatus` stack output per knowledge base says whether a job was started and, if not, gives the `aws bedrock-agent start-ingestion-job` command to run. `StartIngestion` is now a `Custom::BlocksKnowledgeBaseIngestion` resource backed by one provider per stack, so the first deploy after upgrading replaces the old `Custom::AWS` resource. An `s3://` source is unchanged: after you change its objects, start a sync yourself.
+- a88a277: `KnowledgeBase.retrieve()` no longer stays slow for the life of the process after Bedrock throttles it once. Parallel calls run at full speed again 30 seconds after the last throttle; before, five parallel calls could take seconds instead of about 100 ms. While throttling continues, calls are paced as before, and a throttled call is now tried up to four times instead of three. A call that Bedrock throttles on every attempt therefore takes longer to fail.
+- 9f3dcff: `KnowledgeBase.retrieve()` now checks its `filter` before searching, in local development and on AWS, and rejects a filter that would not narrow the search with `KnowledgeBaseValidationError`. That covers `filter: null`, `filter: {}`, a key without a condition object, an operator other than `equals`, and an `equals` that is missing, not a string, or empty. Before, `null` and `{}` ran an unfiltered search on both runtimes, the local mock matched a condition without `equals` against every document that lacked the key, and AWS sent that condition to Bedrock without a value. Omitting `filter` (or passing `undefined`) still searches the whole knowledge base. Code that passed `filter: {}` or an `equals: ''` condition was previously accepted and now throws; omit `filter` to search everything. `asAgentTool()` uses the same check.
+- c8c979c: In local development, `KnowledgeBase` now reads string attributes from a `.metadata.json` file in Bedrock's simplified format (`"category": "deployment"`). Before, the mock dropped them without a message, so a `filter` on such a key returned no results locally. Number, boolean, and list attributes are still left out locally. Editing a `.metadata.json` file now also rebuilds the local cache; before, the old metadata stayed until a document changed.
+- 3859e47: On AWS, `KVStore` `getBatch`, `putBatch` and `deleteBatch` now send up to 16 DynamoDB requests at a time instead of one after another, share that limit between parallel batch calls on one store, and slow down while DynamoDB throttles, so a large batch finishes much sooner, and when a request fails the entries already written are no longer always the first ones of the batch.
+- d26646e: In local development, a dev server killed while `KVStore` writes its data file no longer leaves the file cut short, which made the store empty at the next start. The store now writes a temporary file and renames it over `store.json`. Deployed apps are not affected.
+- a35c102: In local development, when `KVStore` can't save its data file and can't remove its temporary file either, the error you see is now the one from the save. The `KnowledgeBase` design notes say which throttling failure rates come from a model of Bedrock.
+- adcc277: Add `appendToList(key, field, items)` to `KVStore`. It appends items to a list field of a stored object value in one atomic step and returns the new list, so two callers that append at the same time no longer lose an append to a `get` and `put` of the whole value. On AWS it is one DynamoDB `UpdateItem` with `list_append`; the local mock applies the same change with no `await` between its read and its write.
+
+  The key must hold a value: a key with no value throws `ConditionalCheckFailedException` (409, not retriable), so a stored value keeps passing the schema. A field that is absent starts as an empty list. With a `schema`, the items are validated against the schema of the field before the call. Items the AWS SDK cannot send to DynamoDB, such as `NaN` or a `Date`, throw `ValidationFailedException` in both runtimes. The field cannot be a key field, an indexed field, or the `ttl` field, and the TypeScript types accept only list fields and their element type.
+
+- 82bc015: `KVStore` cursors now carry a tag of the store that issued them, so `query()` and `scan()` reject a cursor from another store with the same key shape with `InvalidQueryException`, while cursors issued by 1.0.0 are still accepted.
+- 101b18c: `KVStore` now rejects an index name that DynamoDB doesn't accept (3 to 255 characters, each a letter, a digit, `_`, `-` or `.`). The constructor throws `KVStoreErrors.InvalidQuery`, naming the store, the index and the rule, both locally and at synth. Before, such a name worked locally and passed synth, and the deploy then failed minutes in.
+- 4ebc833: In a sandbox, a KVStore index change that DynamoDB refuses no longer leaves the stack without its table. The index manager now checks index names before it deletes the table and, if DynamoDB refuses the new table or the wait for the delete fails, creates the table again with its previous indexes and settings and writes its items back before it fails. The next deploy with the cause fixed then works. Status checks after the delete are tried again on throttling and 5xx errors, the SDK retries `LimitExceededException` (too many table operations at once in the account), and a `CreateTable` answered with `ResourceInUseException` is checked before anything else is created or written, so a table created by a call whose response was lost gets its items back.
+- 1ed6e32: The `KVStore` tests no longer depend on an expiry date in January 2027. Behavior is unchanged.
+- e9f4af0: `KVStore` now throws a named `ValidationFailedException`, on the mock and on AWS, for a value, number key, condition operand or `ttlSeconds` that the AWS SDK cannot send to DynamoDB (such as `NaN`, `Infinity`, a `Date`, a symbol or a number outside the safe integer range), where AWS previously returned a 500 with no error name, and the mock now also rejects such a number key or query operand on `get`, `delete` and `query`, which it previously accepted.
+- 2de6d30: Type the list that KVStore `appendToList()` returns as the stored list, using the input type of the schema, so a schema that transforms or brands its values no longer gives a type the value does not have. A schema that only brands its list items now returns the unbranded item type.
+- 572ac31: Return schema-transformed arrays from KVStore reads while preserving undeclared stored fields outside those arrays.
+- e18fc25: Fix stack deletes that failed with `The function could not be updated due to a concurrent update operation` (Lambda, status code 409) and had to be run again. CloudFormation deleted the `AWS::Lambda::Permission` resources of one function in parallel. They now depend on each other, so CloudFormation creates and deletes them one at a time. This includes permissions the app grants on a CDK Blocks function in the same stack.
+
+  The backend's REST API and the server and image REST APIs of `Hosting` now use one invoke permission per function instead of two per method. It lets API Gateway invoke the function from any stage, method and path of that one API; before, each permission named one method and path of the deployed stage or of the console's test stage. On the next deploy, CloudFormation creates the new permission before it removes the old ones. It still removes the old ones in parallel, so that first deploy can show `DELETE_FAILED` events with the same 409. CloudFormation tries each delete up to three times. If one still fails, the deploy succeeds and the old statement stays in the function's policy; it allows nothing the new permission doesn't, and `aws lambda remove-permission` removes it.
+
+- 89d006b: `Logger` now validates its `level` option at runtime. A level is matched case-insensitively, so `'WARN'` works. An unknown level such as `'verbose'` falls back to `'info'` and logs one warning, where before it silently dropped every line, including `error()`. That warning includes the logger's `defaultContext`, and under `cdk synth` an unknown level also adds a CDK warning (`@aws-cdk-blocks/bb-logger:unknownLevel`). The aliases `'warning'`, `'trace'` and `'fatal'` are accepted as `'warn'`, `'debug'` and `'error'`.
+- c6cd41c: Serialize an object that appears more than once in a log context instead of marking it circular. `log.info('x', { a: o, b: o })` now logs `b` in full instead of `"[Circular]"`; only a reference back to an object on its own path is replaced with `"[Circular]"`. One object is written out at most 8 times per log entry, and later references to it are replaced with `"[Repeated]"`, so a deeply shared object graph cannot produce an oversized line.
+- 8e2da51: `npm run deploy` and `npm run destroy` now handle an app whose `Hosting` adds a second stack in us-east-1 for the CloudFront 5xx alarm (an app outside us-east-1 whose stack has a resolved `env`).
+
+  - **Destroy.** `npm run destroy` deletes the production stack and the CloudFront monitoring stack Hosting added for it, from the assembly it checked, and nothing else. Before, it passed no stack to `cdk destroy`, which refuses an app with two stacks. It stops before deleting when another stack depends on the production stack, and lists the stacks the production stack depended on, which it never deletes. A destroy that stopped halfway can be run again.
+  - **Destroy retry.** When a production destroy fails and retries, it no longer empties every S3 bucket of the app's stacks. It empties only a bucket that CloudFormation could not delete in that attempt because it still holds objects, so a bucket the stack retains keeps its data. Both destroy commands make their own AWS calls with the credentials CDK uses (access keys before `AWS_PROFILE`), only in the account those credentials were verified for, and name that account as the expected bucket owner.
+  - **Deploy.** `npm run deploy` synthesizes first, checks that CDK is bootstrapped in every Region the app's stacks deploy to, then deploys that assembly. A missing bootstrap in us-east-1 now stops the deploy before anything is created, with the `cdk bootstrap` command to run.
+  - **Two commands in one checkout.** Each deploy and destroy synthesizes into its own directory under `.cdk-blocks-sandbox/` and reads its own outputs file, then copies the assembly to `cdk.out` (or `output` in `cdk.json`) and replaces `outputs.production.json` after a successful deploy. `deploy`, `destroy`, `sandbox`, `sandbox:deploy` and `sandbox:preview` hold a lock (`.cdk-blocks-sandbox/synth.pid`) while they generate the client and synthesize; a second command started meanwhile stops at once and names the first.
+  - **Hosting.** The us-east-1 monitoring stack no longer raises aws-cdk-lib's `@aws-cdk/core:crossStackReferencesDefaultStrong` warning: it sets the cross-stack reference strength to `strong`, the default, unless the app chose one.
+  - **Pipeline.** Inside a pipeline, an app file that passes `CDK_DEFAULT_ACCOUNT` and `CDK_DEFAULT_REGION` to its stack gets the stage's account and Region, not those of the pipeline's own synth.
+
+  With `BLOCKS_LOG_LEVEL` unset, `verbose` or `debug`, a deploy prints the CDK CLI's synth lines and each construct warning twice (once for the synth, once for the deploy). A `build` command in `cdk.json` still runs once.
+
+- 3fce2ab: Next.js on-demand revalidation (`revalidateTag`, `revalidatePath`, `res.revalidate`) now reaches the CloudFront cache. Behind the CloudFront door the Next.js server invalidates the revalidated pages on the distribution, so the edge stops serving the old page for the rest of its `s-maxage` (up to 1 day). The server gets `cloudfront:CreateInvalidation` on its own distribution only, and reads the distribution id from an SSM parameter. This applies when the adapter generates `open-next.config.ts` and the build uses `@opennextjs/aws` 4.1.14 or later; see "On-demand revalidation (Next.js)" in the Hosting README for the cases it doesn't cover and their workaround.
+- 181fdbb: Next.js on Lambda now gzips its streamed server responses for clients that accept gzip, behind the CloudFront door and behind `apiGateway` with `api: 'rest'`. Before, the server sent them with `content-encoding: identity` and no `Content-Length`, so CloudFront could not compress them and every page's HTML reached the browser uncompressed. A compressed response drops the page's uncompressed `Content-Length`, every response from the wrapper carries `Vary: Accept-Encoding`, and a client that refuses gzip with `q=0` gets an uncompressed body. The README now also states that the ALB and API Gateway doors otherwise compress static files only, how a Lambda Web Adapter server (Astro, SvelteKit, Nitro's `node-server` preset) can compress its own server responses there, and that Next.js on Lambda (its wrapper sets `Content-Encoding` itself) and Nitro's `aws-lambda` preset (its handler turns a text-typed body into a UTF-8 string, which corrupts a compressed one) must not.
+- ad0d6e9: CloudFront keeps an idle connection to a regional API Gateway API open for up to 60 seconds, and to an Application Load Balancer for up to 50 seconds, instead of 5. A request that arrives within that time can reuse the connection instead of waiting for a new one to the stack's Region. This covers server-rendered pages (Next.js, Nuxt, SvelteKit, Astro on `compute.type: 'lambda'`), Nuxt images, the API of a backend with `apiFrontDoor: 'cloudfront'`, and the stacked CloudFront and ALB front door. API calls of a backend on the default `apiFrontDoor`, and API calls through a custom front door (`frontDoor: { kind: 'custom' }`), are unchanged. If you lowered the idle timeout of a CDK Blocks load balancer that CloudFront reaches, keep it above 50 seconds. The next deploy updates the distribution in place.
+- d19d807: Preserve dollar signs in PostgreSQL identifiers when binding positional parameters through the RDS Data API.
+- 8cf1255: The logs of the Lambdas that run custom resources during a deploy now expire. These Lambdas are the provider framework functions for `AppSetting` secrets, `Database` migrations and `KVStore` indexes, plus Hosting's ISR tag-table seed and route-store writer. They used to log to `/aws/lambda/<function>`, which Lambda creates with no retention, so those logs were kept forever. Each one now logs to a log group the stack creates and deletes.
+
+  - `AppSetting`, `Database` and `KVStore`: the retention is `defaults.logRetention`.
+  - Hosting's ISR tag-table seed: the retention is `compute.logRetention`, or two weeks by default, the same as the revalidation worker. Its handler moves to the same log group.
+  - Hosting's route-store writer: the retention is one month. Its handler moves to the same log group.
+
+  The roles of these Lambdas, and of the handlers they call, now deny `logs:CreateLogGroup`, as `Auth`'s deploy-time Lambdas already did. A log line flushed after the stack has deleted a group can no longer recreate that group, with no retention, outside the stack.
+
+  Upgrading doesn't adopt or delete the `/aws/lambda/<function>` log groups that these Lambdas already created on a deployed stack. Those groups still keep their logs forever and stay behind when the stack is deleted. After upgrading, set a retention on them or delete them. Their names are `/aws/lambda/` followed by the function name, which CloudFormation usually starts with the stack name.
+
+- 42e947d: The links to the design decisions in the `DESIGN.md` of `@aws-cdk-blocks/auth-common` and `@aws-cdk-blocks/bb-kv-store` now open on GitHub. They pointed at a file outside the published package, so they were dead on npm and in `node_modules`.
+- 598864b: Removed redundant tests. The starter templates' own tests now wait up to 60 seconds for the dev server to start, so a cold start on a slow machine no longer fails them. Behavior and public API are unchanged.
+- cb1dc82: Server-side `Realtime` subscribers in the same process now each receive their own copy of a published message, in the JSON form a WebSocket delivers. Before, the local mock (and, on AWS, same-process delivery before a subscriber's socket was live) handed every handler the publisher's object, so a handler that mutated its message changed it for the next handler and for the publisher, and values such as a `Date` arrived unconverted.
+- f9a6e94: Remove test assertions that duplicate what each test already checks about the current behavior. Tests only; no behavior change.
+- 98c16a1: Removed source files that nothing imported and that no package export points to. Behaviour and the public API are unchanged.
+- f11f0a6: A framework-generated key in Secrets Manager (such as the `Auth` session secret) now grants the execution role `kms:Decrypt` through Secrets Manager when the secret has a customer-managed key, so reads no longer fail with `AccessDeniedException`.
+- 81190fd: The local mock now seeds a `generate: true` secret the way Secrets Manager does: 32 characters from its default set of letters, digits and punctuation, with at least one of each. It used to seed a URL-safe base64 string, so code that put the value into a URL, header or connection string without encoding it worked locally and failed on AWS.
+- 1cd3cc2: `Secret.put()` now rejects an empty, non-string or over-65,536-byte value with `SecretErrors.ValidationFailed` and `Secret.get()` returns `null` for a version id Secrets Manager cannot accept, both locally and on AWS, and `AppSetting.put('')` on a `secret: true` setting, which used to succeed and leave every later `get()` failing, now throws `AppSettingErrors.ValidationFailed` on write.
+- ae00f24: The test helper that checks every IAM role carries `defaults.permissionsBoundary` and is listed in the IAM report now has one definition in `@aws-cdk-blocks/core` instead of a copy in five packages' tests. Behaviour is unchanged.
+- bff967a: Fix migration of existing local Building Block data with long filenames. The migration uses a short temporary name and still leaves files already present at the destination untouched.
+- 9316f20: Generating the OpenRPC spec of an app that uses the Auth Block is faster: the type extractor parses each source file once instead of twice. The generated spec does not change.
+- 280d9c6: `npm run spec` (`cdk-blocks generate spec`) now describes the parameters and results of an API namespace that `cdk-blocks/index.ts` re-exports from another file (`export { orders } from './orders.js'`, `export * from './orders.js'`, or an import followed by `export { orders }`) or exports under another name (`export { orders as shop }`). Before, the OpenRPC spec, and the native clients generated from it, described every method of such a namespace as `unknown`. The same now holds for a namespace that exists only in some configurations (`export const socialApi = social?.createApi()`), and for a method written as a function-valued property (`ping: async (count: number) => …`) of a namespace constructed in the entry file. A method tagged `@blocksSkipCodegen` is now left out of the spec when its namespace is defined in another file, as it already was for one defined in the entry file. When the spec still has no TypeScript types for a method, `generate spec` now prints a warning that names it.
+- d56734c: The stacked door's edge now uses the CloudFront door's security headers. By default that is AWS's managed `SecurityHeadersPolicy`, so a security header the server sets itself (for example `X-Frame-Options: DENY` from middleware) reaches the browser instead of being replaced at the edge. The edge no longer adds a default `Content-Security-Policy`, and its default `Strict-Transport-Security` is the managed policy's (`max-age=31536000`, and a server-set value wins), as on the CloudFront door. To keep a CSP on responses that don't carry one, emit it from the app, or set `features.edge.contentSecurityPolicy` (the edge then sets that CSP and fixed values for the other security headers, which replace the server's). With `features.edge.contentSecurityPolicy` set, the edge gets the same custom policy as the CloudFront door with `contentSecurityPolicy`. The edge also no longer creates its own response headers policy by default, so it uses none of the account's response headers policy quota.
+- 80fecc3: A refresh through the stub IdP now keeps the scope granted at sign-in. Before, every refresh answered `openid email profile`, even for a sign-in that asked for less. A refresh token the stub issued before this change still refreshes, to `openid email profile` as before. Rotation and revocation are still remembered per Lambda instance, so on a sandbox a spent or revoked refresh token can still refresh at another instance.
+- 604ba1b: Telemetry sends now wait up to 3 seconds for an answer from the telemetry endpoint, up from 500 ms, so fewer usage events are lost on a slow network. The wait covers the DNS lookup and the connection as well as the answer. The send still runs in a separate background process, so a CLI command never waits for it and its exit code does not change.
+- e2a0626: Stop inheriting expired local trace contexts in work that outlives a segment. Use the nearest open ancestor, or start a new trace if its root has already ended.
+- 750dd28: The local `Tracer` mock now keeps overlapping top-level `startSegment` calls, such as concurrent dev-server requests, in separate traces. Each keeps its own trace ID, root annotations, root metadata and child segments, and nested segments, including ones run in parallel, attach to the parent in their own async chain. When a segment's function throws a value that is not an `Error`, such as `undefined`, `null` or a string, the local mock now rethrows that value unchanged instead of a `TypeError`, as the AWS runtime does. The recorded segment error follows X-Ray: a string is recorded as the message, and `undefined`, `null` and other non-object values record no error.
+- fe668e7: `npm run dev` no longer loads the TypeScript compiler on every backend save to look for `secret()` and `config()` calls when the source text shows there are none. An app with a file that contains a backslash, or that has the word `secret` or `config` and imports from a module that exports those functions (such as `aws-cdk-blocks`), is still parsed. The generated types are the same. When no file needs parsing, `npm run typegen`, with or without `--check`, also no longer fails if `typescript` is not installed.
+- 4a999ab: Internal helpers that were only used inside their own file are no longer exported from that file. Nothing reachable through a package entry point changed.
+- 01259a7: Use the remaining deploy `--wait-live` time for the CloudFront invalidation check after fetching the runtime config.
+- 1f7712c: On Windows, `npm run dev` now starts when the pidfile a hard-killed dev server left behind names a pid that Windows has since given to another process. A live pid counts as the recorded dev server only if its process started before the pidfile was written. When Windows can't say when the process started (for example `powershell.exe` can't run), the pid still counts as the dev server, so the start is refused as before.
+- Updated dependencies [62eb34e]
+- Updated dependencies [2cc74da]
+- Updated dependencies [2cc74da]
+- Updated dependencies [a6e4851]
+- Updated dependencies [4134d59]
+- Updated dependencies [c2c7531]
+- Updated dependencies [833ccff]
+- Updated dependencies [8c36cae]
+- Updated dependencies [296e9ee]
+- Updated dependencies [da78db0]
+- Updated dependencies [3189cc7]
+- Updated dependencies [3064c36]
+- Updated dependencies [2cc74da]
+- Updated dependencies [a255cab]
+- Updated dependencies [3c96912]
+- Updated dependencies [ba17e13]
+- Updated dependencies [1e88d52]
+- Updated dependencies [74a0338]
+- Updated dependencies [b502826]
+- Updated dependencies [cdac5f3]
+- Updated dependencies [ecc30c6]
+- Updated dependencies [2fdfac1]
+- Updated dependencies [8dbfa78]
+- Updated dependencies [4d0a639]
+- Updated dependencies [6ddecd9]
+- Updated dependencies [722180b]
+- Updated dependencies [10e476a]
+- Updated dependencies [296e9ee]
+- Updated dependencies [e83b4a6]
+- Updated dependencies [cac270f]
+- Updated dependencies [2af2c51]
+- Updated dependencies [557f84a]
+- Updated dependencies [a192583]
+- Updated dependencies [ebbf89a]
+- Updated dependencies [e5c661f]
+- Updated dependencies [e103a68]
+- Updated dependencies [88e67ad]
+- Updated dependencies [62eb34e]
+- Updated dependencies [b5cc142]
+- Updated dependencies [c7da235]
+- Updated dependencies [d8b3d99]
+- Updated dependencies [eccd935]
+- Updated dependencies [5df8265]
+- Updated dependencies [8f4d84d]
+- Updated dependencies [22cad05]
+- Updated dependencies [a2ddda2]
+- Updated dependencies [1603858]
+- Updated dependencies [3d73cc2]
+- Updated dependencies [98c16a1]
+- Updated dependencies [5ae853c]
+- Updated dependencies [f1dc1fd]
+- Updated dependencies [8ab98f2]
+- Updated dependencies [8d9b5e7]
+- Updated dependencies [d59d548]
+- Updated dependencies [0f0c781]
+- Updated dependencies [95bfa10]
+- Updated dependencies [d3d658b]
+- Updated dependencies [8fc2801]
+- Updated dependencies [cd1234e]
+- Updated dependencies [5290e0a]
+- Updated dependencies [e114168]
+- Updated dependencies [ee0fcee]
+- Updated dependencies [0efb3e2]
+- Updated dependencies [6c51a13]
+- Updated dependencies [4e82bd5]
+- Updated dependencies [ab6120b]
+- Updated dependencies [d54eef0]
+- Updated dependencies [bc97b17]
+- Updated dependencies [6f3355b]
+- Updated dependencies [3b66b2a]
+- Updated dependencies [00d30e5]
+- Updated dependencies [00d30e5]
+- Updated dependencies [2bba814]
+- Updated dependencies [c9f3dda]
+- Updated dependencies [ef305b8]
+- Updated dependencies [2891978]
+- Updated dependencies [e474b0d]
+- Updated dependencies [e657fe6]
+- Updated dependencies [11a46bd]
+- Updated dependencies [3ebe02d]
+- Updated dependencies [e1c5c6f]
+- Updated dependencies [6a60256]
+- Updated dependencies [8e7be9a]
+- Updated dependencies [e9be272]
+- Updated dependencies [bee8c56]
+- Updated dependencies [4e74182]
+- Updated dependencies [20200b8]
+- Updated dependencies [ec0ab1c]
+- Updated dependencies [67a2b28]
+- Updated dependencies [e51858a]
+- Updated dependencies [598864b]
+- Updated dependencies [6e0827f]
+- Updated dependencies [87dec66]
+- Updated dependencies [e013282]
+- Updated dependencies [bfadca1]
+- Updated dependencies [ed9bda5]
+- Updated dependencies [f8de1e6]
+- Updated dependencies [50fc4a6]
+- Updated dependencies [e810a67]
+- Updated dependencies [9918a17]
+- Updated dependencies [10e476a]
+- Updated dependencies [5bb9e0b]
+- Updated dependencies [901710f]
+- Updated dependencies [1701d64]
+- Updated dependencies [338b6e6]
+- Updated dependencies [896cdab]
+- Updated dependencies [532439a]
+- Updated dependencies [5b79256]
+- Updated dependencies [2cd21a5]
+- Updated dependencies [f94ed7f]
+- Updated dependencies [03fb5c4]
+- Updated dependencies [62eb34e]
+- Updated dependencies [753ea44]
+- Updated dependencies [67336fc]
+- Updated dependencies [17a2765]
+- Updated dependencies [25b234a]
+- Updated dependencies [0553cf2]
+- Updated dependencies [18304d2]
+- Updated dependencies [bc155b0]
+- Updated dependencies [6e37214]
+- Updated dependencies [47f10fb]
+- Updated dependencies [7ba29e0]
+- Updated dependencies [782e346]
+- Updated dependencies [dc0957f]
+- Updated dependencies [937473c]
+- Updated dependencies [285d5bd]
+- Updated dependencies [faac6ba]
+- Updated dependencies [af8ba8e]
+- Updated dependencies [b9e25f0]
+- Updated dependencies [844b04b]
+- Updated dependencies [bf4b9f3]
+- Updated dependencies [fb9bc31]
+- Updated dependencies [3d41fcd]
+- Updated dependencies [8cf0ec8]
+- Updated dependencies [8d817ff]
+- Updated dependencies [a1898e8]
+- Updated dependencies [1252790]
+- Updated dependencies [a88a277]
+- Updated dependencies [64b6201]
+- Updated dependencies [9f3dcff]
+- Updated dependencies [c8c979c]
+- Updated dependencies [3859e47]
+- Updated dependencies [d26646e]
+- Updated dependencies [a35c102]
+- Updated dependencies [adcc277]
+- Updated dependencies [82bc015]
+- Updated dependencies [3e49417]
+- Updated dependencies [101b18c]
+- Updated dependencies [cba02e7]
+- Updated dependencies [4ebc833]
+- Updated dependencies [1ed6e32]
+- Updated dependencies [e9f4af0]
+- Updated dependencies [2de6d30]
+- Updated dependencies [572ac31]
+- Updated dependencies [e18fc25]
+- Updated dependencies [2fa0863]
+- Updated dependencies [51cdc0f]
+- Updated dependencies [89d006b]
+- Updated dependencies [c6cd41c]
+- Updated dependencies [8e2da51]
+- Updated dependencies [3fce2ab]
+- Updated dependencies [181fdbb]
+- Updated dependencies [ad0d6e9]
+- Updated dependencies [d19d807]
+- Updated dependencies [8cf1255]
+- Updated dependencies [30298fe]
+- Updated dependencies [42e947d]
+- Updated dependencies [598864b]
+- Updated dependencies [b16f2d6]
+- Updated dependencies [4bc9645]
+- Updated dependencies [7b5a1d5]
+- Updated dependencies [90a36ef]
+- Updated dependencies [cb1dc82]
+- Updated dependencies [f9a6e94]
+- Updated dependencies [98c16a1]
+- Updated dependencies [6512cdf]
+- Updated dependencies [b1f57bc]
+- Updated dependencies [f11f0a6]
+- Updated dependencies [81190fd]
+- Updated dependencies [1cd3cc2]
+- Updated dependencies [c9e97b8]
+- Updated dependencies [ae00f24]
+- Updated dependencies [590ae95]
+- Updated dependencies [bff967a]
+- Updated dependencies [9316f20]
+- Updated dependencies [280d9c6]
+- Updated dependencies [d56734c]
+- Updated dependencies [d56734c]
+- Updated dependencies [e44f03d]
+- Updated dependencies [80fecc3]
+- Updated dependencies [dcbc505]
+- Updated dependencies [604ba1b]
+- Updated dependencies [e2a0626]
+- Updated dependencies [750dd28]
+- Updated dependencies [fe668e7]
+- Updated dependencies [4a999ab]
+- Updated dependencies [bd16eaa]
+- Updated dependencies [01259a7]
+- Updated dependencies [1f7712c]
+  - @aws-cdk-blocks/core@1.1.0
+  - @aws-cdk-blocks/bb-agent@1.1.0
+  - @aws-cdk-blocks/bb-app-setting@1.0.1
+  - @aws-cdk-blocks/hosting@1.1.0
+  - @aws-cdk-blocks/bb-async-job@1.0.1
+  - @aws-cdk-blocks/bb-auth@1.1.0
+  - @aws-cdk-blocks/auth-common@1.0.1
+  - @aws-cdk-blocks/bb-database@1.0.1
+  - @aws-cdk-blocks/bb-file-bucket@1.1.0
+  - @aws-cdk-blocks/bb-metrics@1.1.0
+  - @aws-cdk-blocks/bb-realtime@1.0.1
+  - @aws-cdk-blocks/bb-cron-job@1.0.1
+  - @aws-cdk-blocks/bb-compute@1.0.1
+  - @aws-cdk-blocks/bb-dashboard@1.0.1
+  - @aws-cdk-blocks/bb-email-client@1.0.1
+  - @aws-cdk-blocks/bb-knowledge-base@1.1.0
+  - @aws-cdk-blocks/bb-kv-store@1.1.0
+  - @aws-cdk-blocks/bb-logger@1.0.1
+  - @aws-cdk-blocks/bb-secret@1.0.1
+  - @aws-cdk-blocks/bb-tracer@1.0.1
+  - @aws-cdk-blocks/bb-container-compute@1.0.1
+  - @aws-cdk-blocks/bb-lambda-compute@1.0.1
+
 ## 1.0.1
 
 ### Patch Changes
